@@ -1,0 +1,51 @@
+{
+  "last_node_id": 4,
+  "last_link_id": 3,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadImage",
+      "pos": [80, 140],
+      "size": [300, 314],
+      "properties": {},
+      "widgets_values": ["new-product.png", "image"]
+    },
+    {
+      "id": 2,
+      "type": "FablunH3ProSwap",
+      "pos": [440, 140],
+      "size": [400, 340],
+      "inputs": [
+        { "name": "ref_image_1", "type": "IMAGE", "link": 1 }
+      ],
+      "properties": { "Node name for S&R": "FablunH3ProSwap" },
+      "widgets_values": [
+        "./source-clip.mp4",
+        "object_swap",
+        "480p",
+        5,
+        "16:9",
+        "handheld bottle",
+        "Replace the handheld bottle with <Picture 1>, preserving camera motion and studio lighting"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "ShowText|pysssss",
+      "pos": [900, 140],
+      "size": [320, 160],
+      "inputs": [
+        { "name": "text", "type": "STRING", "link": 2 }
+      ],
+      "properties": {}
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 0, "IMAGE"],
+    [2, 2, 0, 3, 0, "STRING"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}

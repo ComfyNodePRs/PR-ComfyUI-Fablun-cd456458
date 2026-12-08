@@ -1,0 +1,17 @@
+[project]
+name = "ComfyUI-Fablun"
+description = "Official ComfyUI custom nodes for Fablun AI Video & Image API (H3 Pro Object/Character Swap, H3 Max, MAGI-2, Seedance 2.5, Kling 4.0, Veo 3.1, FLUX 3, GPT Image 2)."
+version = "0.1.0"
+license = { file = "LICENSE" }
+dependencies = [
+    "requests>=2.31.0",
+    "Pillow>=10.0.0",
+]
+
+[project.urls]
+Repository = "https://github.com/Crimson-Pass/ComfyUI-Fablun"
+
+[tool.comfy]
+PublisherId = "fablun"
+DisplayName = "Fablun AI Video & Image"
+Icon = "https://fablun.com/assets/fablun-apple-touch-05-13d28dd1d1d1c2b5.png"

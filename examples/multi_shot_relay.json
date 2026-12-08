@@ -1,0 +1,60 @@
+{
+  "last_node_id": 4,
+  "last_link_id": 3,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "FablunVideoGenerate",
+      "pos": [80, 120],
+      "size": [380, 300],
+      "properties": { "Node name for S&R": "FablunVideoGenerate" },
+      "widgets_values": [
+        "magi-2",
+        "Wide establishing drone shot over misty coastal cliffs at golden hour",
+        "720P",
+        5,
+        "16:9",
+        true,
+        -1
+      ]
+    },
+    {
+      "id": 2,
+      "type": "FablunExtractLastFrame",
+      "pos": [520, 120],
+      "size": [300, 140],
+      "inputs": [
+        { "name": "video_path", "type": "STRING", "link": 1 }
+      ],
+      "properties": { "Node name for S&R": "FablunExtractLastFrame" },
+      "widgets_values": ["last"]
+    },
+    {
+      "id": 3,
+      "type": "FablunVideoGenerate",
+      "pos": [880, 120],
+      "size": [380, 320],
+      "inputs": [
+        { "name": "first_frame", "type": "IMAGE", "link": 2 }
+      ],
+      "properties": { "Node name for S&R": "FablunVideoGenerate" },
+      "widgets_values": [
+        "h3-max-turbo",
+        "Continue smoothly descending toward the breaking waves below",
+        "768P",
+        5,
+        "adaptive",
+        true,
+        -1
+      ]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 0, "STRING"],
+    [2, 2, 0, 3, 0, "IMAGE"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}
