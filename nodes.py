@@ -5,7 +5,9 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from typing import Any
@@ -19,7 +21,10 @@ try:
         VIDEO_MODELS,
         FablunClient,
         bytes_to_data_uri,
+        is_within_directory,
         json_dumps_pretty,
+        validate_task_id,
+        write_bytes_no_follow,
     )
 except ImportError:
     from fablun_api import (  # type: ignore[no-redef]
@@ -28,7 +33,10 @@ except ImportError:
         VIDEO_MODELS,
         FablunClient,
         bytes_to_data_uri,
+        is_within_directory,
         json_dumps_pretty,
+        validate_task_id,
+        write_bytes_no_follow,
     )
 
 try:
@@ -42,21 +50,158 @@ except ImportError:  # pragma: no cover
     torch = None  # type: ignore[assignment]
 
 
-def _default_output_dir(custom_dir: str = "") -> Path:
-    if custom_dir and str(custom_dir).strip():
-        out = Path(str(custom_dir).strip()).expanduser()
-        out.mkdir(parents=True, exist_ok=True)
-        return out
+_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,160}$")
+
+
+def _comfy_output_root() -> Path:
     try:
         import folder_paths  # type: ignore[import-not-found]
 
-        out = Path(folder_paths.get_output_directory()) / "fablun"
-        out.mkdir(parents=True, exist_ok=True)
-        return out
+        return Path(folder_paths.get_output_directory()).resolve(strict=False)
     except ImportError:
-        out = Path.cwd() / "output" / "fablun"
-        out.mkdir(parents=True, exist_ok=True)
-        return out
+        return (Path.cwd() / "output").resolve(strict=False)
+
+
+def _comfy_input_root() -> Path:
+    try:
+        import folder_paths  # type: ignore[import-not-found]
+
+        return Path(folder_paths.get_input_directory()).resolve(strict=False)
+    except ImportError:
+        return (Path.cwd() / "input").resolve(strict=False)
+
+
+def _pack_output_root() -> Path:
+    comfy_out = _comfy_output_root()
+    if comfy_out.is_symlink():
+        raise ValueError(f"ComfyUI output directory must not be a symlink: {comfy_out}")
+    pack_root = comfy_out / "fablun"
+    if pack_root.is_symlink():
+        raise ValueError(f"Fablun output directory must not be a symlink: {pack_root}")
+    resolved_pack = pack_root.resolve(strict=False)
+    if not is_within_directory(resolved_pack, comfy_out) or resolved_pack == comfy_out:
+        raise ValueError("Fablun output directory escapes ComfyUI output directory.")
+    return resolved_pack
+
+
+def _allowed_input_roots() -> tuple[Path, Path]:
+    return (_comfy_input_root(), _pack_output_root())
+
+
+def _ensure_no_symlink_components(rel_parts: tuple[str, ...], base: Path) -> None:
+    cur = base
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing symlink in output path: {cur}")
+
+
+def _default_output_dir(custom_dir: str = "") -> Path:
+    comfy_out = _comfy_output_root()
+    pack_root = _pack_output_root()
+    raw = str(custom_dir or "").strip()
+    if not raw:
+        pack_root.mkdir(parents=True, exist_ok=True)
+        if pack_root.is_symlink() or not is_within_directory(pack_root.resolve(strict=True), comfy_out):
+            raise ValueError("Fablun output directory escapes ComfyUI output directory.")
+        return pack_root
+
+    if "\x00" in raw or raw.startswith("~"):
+        raise ValueError(f"Invalid output_dir: {raw}")
+
+    cand = Path(raw)
+    if ".." in cand.parts:
+        raise ValueError(f"Path traversal is not allowed in output_dir: {raw}")
+
+    if cand.is_absolute():
+        if cand.is_symlink():
+            raise ValueError(f"Refusing symlink in output_dir: {cand}")
+        resolved = cand.resolve(strict=False)
+        if not is_within_directory(resolved, pack_root) or not is_within_directory(resolved, comfy_out):
+            raise ValueError(
+                f"output_dir must stay within ComfyUI's output/fablun directory ({pack_root})."
+            )
+        rel = resolved.relative_to(pack_root)
+        _ensure_no_symlink_components(rel.parts, pack_root)
+        target = pack_root / rel
+    else:
+        _ensure_no_symlink_components(cand.parts, pack_root)
+        target = pack_root / cand
+        resolved = target.resolve(strict=False)
+        if not is_within_directory(resolved, pack_root) or not is_within_directory(resolved, comfy_out):
+            raise ValueError(
+                f"output_dir must stay within ComfyUI's output/fablun directory ({pack_root})."
+            )
+
+    target.mkdir(parents=True, exist_ok=True)
+    final_resolved = target.resolve(strict=True)
+    if target.is_symlink() or not is_within_directory(final_resolved, pack_root) or not is_within_directory(final_resolved, comfy_out):
+        raise ValueError(f"Resolved output_dir escaped allowed directory: {target}")
+    return final_resolved
+
+
+def _resolve_safe_output_file(out_dir: Path, filename: str) -> Path:
+    clean_name = str(filename or "").strip()
+    if (
+        not _SAFE_FILENAME_RE.fullmatch(clean_name)
+        or Path(clean_name).name != clean_name
+        or ".." in clean_name
+    ):
+        raise ValueError(f"Unsafe output filename: {filename}")
+    pack_root = _pack_output_root()
+    comfy_out = _comfy_output_root()
+    if out_dir.is_symlink() or not is_within_directory(out_dir, pack_root) or not is_within_directory(out_dir, comfy_out):
+        raise ValueError(f"Output directory escapes allowed root: {out_dir}")
+    target = out_dir / clean_name
+    if target.is_symlink():
+        raise ValueError(f"Refusing symlink output file: {target}")
+    resolved_target = target.resolve(strict=False)
+    resolved_dir = out_dir.resolve(strict=False)
+    if (
+        resolved_target.parent != resolved_dir
+        or not is_within_directory(resolved_target, pack_root)
+        or not is_within_directory(resolved_target, comfy_out)
+    ):
+        raise ValueError(f"Output file escapes allowed directory: {target}")
+    return target
+
+
+def _resolve_allowed_video_path(video_path: str) -> Path:
+    raw = str(video_path or "").strip()
+    if not raw or "\x00" in raw or "://" in raw or raw.startswith("~"):
+        raise ValueError("video_path must be a local path inside ComfyUI's input or output/fablun directory.")
+    input_root, pack_output_root = _allowed_input_roots()
+    cand = Path(raw)
+
+    if cand.is_absolute():
+        resolved = cand.resolve(strict=False)
+        if not any(is_within_directory(resolved, root) and resolved != root for root in (input_root, pack_output_root)):
+            raise ValueError(
+                "video_path must reside inside ComfyUI's input directory or output/fablun directory."
+            )
+        if not resolved.exists():
+            raise FileNotFoundError(f"Video file not found: {resolved}")
+        st = resolved.stat()
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"video_path is not a regular file: {resolved}")
+        return resolved
+
+    if ".." in cand.parts:
+        raise ValueError(f"Path traversal is not allowed in video_path: {raw}")
+
+    for root in (input_root, pack_output_root):
+        resolved = (root / cand).resolve(strict=False)
+        if not is_within_directory(resolved, root) or resolved == root:
+            raise ValueError(f"video_path escapes allowed ComfyUI directory: {raw}")
+        if resolved.exists():
+            st = resolved.stat()
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"video_path is not a regular file: {resolved}")
+            return resolved
+
+    raise FileNotFoundError(
+        f"Video file not found inside ComfyUI input or output/fablun directory: {raw}"
+    )
 
 
 def _find_ffmpeg() -> str | None:
@@ -154,7 +299,6 @@ class FablunVideoGenerate:
                 "custom_model": ("STRING", {"default": ""}),
                 "mode": ("STRING", {"default": ""}),
                 "api_key": ("STRING", {"default": ""}),
-                "base_url": ("STRING", {"default": "https://fablun.com"}),
                 "output_dir": ("STRING", {"default": ""}),
             },
         }
@@ -173,11 +317,10 @@ class FablunVideoGenerate:
         custom_model: str = "",
         mode: str = "",
         api_key: str = "",
-        base_url: str = "https://fablun.com",
         output_dir: str = "",
         client: FablunClient | None = None,
     ) -> tuple[str, str, str]:
-        cli = client or FablunClient(api_key=api_key, base_url=base_url)
+        cli = client or FablunClient(api_key=api_key)
         slug = str(custom_model or model).strip()
         first_uri = bytes_to_data_uri(tensor_to_png_bytes(first_frame), "image/png") if first_frame is not None else None
         last_uri = bytes_to_data_uri(tensor_to_png_bytes(last_frame), "image/png") if last_frame is not None else None
@@ -194,10 +337,11 @@ class FablunVideoGenerate:
             generate_audio=generate_audio,
             seed=seed,
         )
-        task_id = str(created.get("id") or created.get("request_id") or "").strip()
+        task_id = validate_task_id(created.get("id") or created.get("request_id") or "")
         task = cli.wait_for_task(task_id)
-        out_path = _default_output_dir(output_dir) / f"{task_id}.mp4"
-        saved = cli.download_task_media(task_id, task, out_path)
+        out_dir = _default_output_dir(output_dir)
+        out_path = _resolve_safe_output_file(out_dir, f"{task_id}.mp4")
+        saved = cli.download_task_media(task_id, task, out_path, allowed_output_root=_pack_output_root())
         return str(saved), task_id, json_dumps_pretty(task)
 
 
@@ -229,7 +373,6 @@ class FablunH3ProSwap:
                 "generate_audio": ("BOOLEAN", {"default": True}),
                 "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
                 "api_key": ("STRING", {"default": ""}),
-                "base_url": ("STRING", {"default": "https://fablun.com"}),
                 "output_dir": ("STRING", {"default": ""}),
             },
         }
@@ -250,12 +393,16 @@ class FablunH3ProSwap:
         generate_audio: bool = True,
         seed: int = -1,
         api_key: str = "",
-        base_url: str = "https://fablun.com",
         output_dir: str = "",
         client: FablunClient | None = None,
     ) -> tuple[str, str, str]:
-        cli = client or FablunClient(api_key=api_key, base_url=base_url)
-        video_url = cli.upload_file(video_path, "video/mp4")
+        cli = client or FablunClient(api_key=api_key)
+        raw_video = str(video_path or "").strip()
+        if raw_video.startswith("https://"):
+            video_url = cli.upload_file(raw_video, "video/mp4")
+        else:
+            src_video = _resolve_allowed_video_path(raw_video)
+            video_url = cli.upload_file(src_video, "video/mp4", allowed_dirs=_allowed_input_roots())
 
         ref_urls: list[str] = []
         for idx, img in enumerate((ref_image_1, ref_image_2, ref_image_3, ref_image_4), 1):
@@ -277,10 +424,11 @@ class FablunH3ProSwap:
             generate_audio=generate_audio,
             seed=seed,
         )
-        task_id = str(created.get("id") or created.get("request_id") or "").strip()
+        task_id = validate_task_id(created.get("id") or created.get("request_id") or "")
         task = cli.wait_for_task(task_id)
-        out_path = _default_output_dir(output_dir) / f"{task_id}.mp4"
-        saved = cli.download_task_media(task_id, task, out_path)
+        out_dir = _default_output_dir(output_dir)
+        out_path = _resolve_safe_output_file(out_dir, f"{task_id}.mp4")
+        saved = cli.download_task_media(task_id, task, out_path, allowed_output_root=_pack_output_root())
         return str(saved), task_id, json_dumps_pretty(task)
 
 
@@ -307,7 +455,6 @@ class FablunImageGenerate:
                 "custom_model": ("STRING", {"default": ""}),
                 "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
                 "api_key": ("STRING", {"default": ""}),
-                "base_url": ("STRING", {"default": "https://fablun.com"}),
                 "output_dir": ("STRING", {"default": ""}),
             },
         }
@@ -323,11 +470,10 @@ class FablunImageGenerate:
         custom_model: str = "",
         seed: int = -1,
         api_key: str = "",
-        base_url: str = "https://fablun.com",
         output_dir: str = "",
         client: FablunClient | None = None,
     ) -> tuple[Any, str, str]:
-        cli = client or FablunClient(api_key=api_key, base_url=base_url)
+        cli = client or FablunClient(api_key=api_key)
         slug = str(custom_model or model).strip()
         ref_uri = bytes_to_data_uri(tensor_to_png_bytes(reference_image), "image/png") if reference_image is not None else None
 
@@ -340,10 +486,11 @@ class FablunImageGenerate:
             reference_image_data_uri=ref_uri,
             seed=seed if seed >= 0 else None,
         )
-        task_id = str(created.get("id") or created.get("request_id") or "").strip()
+        task_id = validate_task_id(created.get("id") or created.get("request_id") or "")
         task = cli.wait_for_task(task_id)
-        out_path = _default_output_dir(output_dir) / f"{task_id}.png"
-        saved = cli.download_task_media(task_id, task, out_path)
+        out_dir = _default_output_dir(output_dir)
+        out_path = _resolve_safe_output_file(out_dir, f"{task_id}.png")
+        saved = cli.download_task_media(task_id, task, out_path, allowed_output_root=_pack_output_root())
         tensor = png_bytes_to_tensor(saved.read_bytes())
         return tensor, str(saved), task_id
 
@@ -374,33 +521,75 @@ class FablunExtractLastFrame:
         position: str = "last",
         output_dir: str = "",
     ) -> tuple[Any, str]:
-        src = Path(str(video_path).strip()).expanduser()
-        if not src.is_file():
-            raise FileNotFoundError(f"Video file not found: {src}")
+        pos = str(position or "").strip()
+        if pos not in ("first", "last"):
+            raise ValueError(f'Unsupported frame position "{position}". Use "first" or "last".')
+        src = _resolve_allowed_video_path(video_path)
         ffmpeg = _find_ffmpeg()
         if not ffmpeg:
             raise FileNotFoundError("ffmpeg binary not found; install ffmpeg to extract video frames.")
 
         out_dir = _default_output_dir(output_dir)
-        out_png = out_dir / f"{src.stem}_{position}.png"
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", src.stem).strip("._-")[:80] or "frame"
+        out_png = _resolve_safe_output_file(out_dir, f"{safe_stem}_{pos}.png")
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_png = Path(tmp) / "frame.png"
-            if position == "first":
-                cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(src), "-vframes", "1", str(tmp_png)]
+            if pos == "first":
+                cmd = [
+                    ffmpeg,
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-protocol_whitelist",
+                    "file",
+                    "-i",
+                    str(src),
+                    "-vframes",
+                    "1",
+                    str(tmp_png),
+                ]
             else:
-                cmd = [ffmpeg, "-y", "-loglevel", "error", "-sseof", "-0.1", "-i", str(src), "-update", "1", "-frames:v", "1", str(tmp_png)]
+                cmd = [
+                    ffmpeg,
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-protocol_whitelist",
+                    "file",
+                    "-sseof",
+                    "-0.1",
+                    "-i",
+                    str(src),
+                    "-update",
+                    "1",
+                    "-frames:v",
+                    "1",
+                    str(tmp_png),
+                ]
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False)
             if proc.returncode != 0 or not tmp_png.is_file():
                 # Fallback for very short (<0.1s) clips: take frame 0 if sseof fails.
-                fallback_cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(src), "-vframes", "1", str(tmp_png)]
+                fallback_cmd = [
+                    ffmpeg,
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-protocol_whitelist",
+                    "file",
+                    "-i",
+                    str(src),
+                    "-vframes",
+                    "1",
+                    str(tmp_png),
+                ]
                 proc2 = subprocess.run(fallback_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False)
                 if proc2.returncode != 0 or not tmp_png.is_file():
                     err = proc.stderr.decode("utf-8", errors="replace").strip()
                     raise RuntimeError(f"ffmpeg frame extraction failed: {err}")
             png_bytes = tmp_png.read_bytes()
 
-        out_png.write_bytes(png_bytes)
+        write_bytes_no_follow(out_png, png_bytes)
         return png_bytes_to_tensor(png_bytes), str(out_png)
 
 
@@ -425,7 +614,6 @@ class FablunQuoteModel:
                 "custom_model": ("STRING", {"default": ""}),
                 "prompt": ("STRING", {"default": ""}),
                 "api_key": ("STRING", {"default": ""}),
-                "base_url": ("STRING", {"default": "https://fablun.com"}),
             },
         }
 
@@ -438,10 +626,9 @@ class FablunQuoteModel:
         custom_model: str = "",
         prompt: str = "",
         api_key: str = "",
-        base_url: str = "https://fablun.com",
         client: FablunClient | None = None,
     ) -> tuple[float, str]:
-        cli = client or FablunClient(api_key=api_key, base_url=base_url)
+        cli = client or FablunClient(api_key=api_key)
         slug = str(custom_model or model).strip()
         quote = cli.quote_model(
             model=slug,

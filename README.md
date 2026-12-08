@@ -33,6 +33,11 @@ export FABLUN_API_KEY="sk-fablun-..."
 ```
 Or pass `api_key` directly in any node input.
 
+## Security & File Paths
+- **Official API Host Only:** All API requests and Bearer authentication headers are pinned exclusively to `https://fablun.com` (there is no workflow-controllable `base_url` input). Result media downloads are restricted to HTTPS on approved Fablun and storage hosts, including after redirects.
+- **Confined Output Directory:** Generated videos, images, and extracted frames are written inside ComfyUI's `output/fablun/` folder. The optional `output_dir` input only accepts relative subfolders (or paths) inside `output/fablun/`.
+- **Confined Local Video Inputs:** Local `video_path` inputs for `FablunH3ProSwap` and `FablunExtractLastFrame` are restricted to files inside ComfyUI's `input/` directory or `output/fablun/` (`FablunH3ProSwap` also accepts `https://` URLs).
+
 ## Example Workflows
 - [`examples/h3_pro_object_swap.json`](./examples/h3_pro_object_swap.json) — E-commerce product swap inside a real reference video.
 - [`examples/multi_shot_relay.json`](./examples/multi_shot_relay.json) — Generate shot 1 → extract last frame → relay directly into shot 2.
